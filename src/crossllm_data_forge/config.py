@@ -33,6 +33,10 @@ class PipelineOptions(BaseModel):
     review_batch_size: int = Field(default=4, ge=1, le=20)
     revision_batch_size: int = Field(default=4, ge=1, le=20)
     rereview_batch_size: int = Field(default=4, ge=1, le=20)
+    # Reviewer batch size used once a run exceeds the small-batch range (>30). Root
+    # cause of the earlier empty-JSON incident was reviewer concurrency (4), not batch
+    # size, so this can safely exceed the old hard-coded 2 while concurrency stays at 1.
+    large_run_review_batch_size: int = Field(default=3, ge=1, le=20)
     concurrency: int = Field(default=4, ge=1, le=32)
     max_generation_attempts: int = Field(default=8, ge=1, le=100)
     max_revision_rounds: int = Field(default=1, ge=0, le=3)

@@ -449,13 +449,15 @@ async def test_large_run_throttles_reviewer_batch_size(tmp_path: Path) -> None:
     )
     pipeline._configure_run_limits(100)
 
-    await pipeline._process_candidate_batch(
+    await pipeline._process_chunk(
         [CandidateQuestion.model_validate(candidate) for candidate in candidates]
     )
 
     assert pipeline.max_generation_attempts > config.pipeline.max_generation_attempts
-    assert pipeline.effective_review_batch_size == 2
-    assert review_client.batch_sizes == [2, 1]
+    # Large runs throttle the reviewer batch size to large_run_review_batch_size
+    # (default 3, below the configured 4) while reviewer concurrency stays locked at 1.
+    assert pipeline.effective_review_batch_size == 3
+    assert review_client.batch_sizes == [3]
 
 
 async def test_large_run_processes_candidates_in_segments(tmp_path: Path, monkeypatch) -> None:
@@ -477,13 +479,14 @@ async def test_large_run_processes_candidates_in_segments(tmp_path: Path, monkey
 
     processed_batch_sizes: list[int] = []
 
-    async def fake_process_candidate_batch(batch: list[CandidateQuestion]) -> None:
+    async def fake_answer_stage(batch: list[CandidateQuestion]) -> list:
         processed_batch_sizes.append(len(batch))
+        return []
 
     async def no_sleep(_: float) -> None:
         return None
 
-    monkeypatch.setattr(pipeline, "_process_candidate_batch", fake_process_candidate_batch)
+    monkeypatch.setattr(pipeline, "_answer_stage", fake_answer_stage)
     monkeypatch.setattr("crossllm_data_forge.pipeline.asyncio.sleep", no_sleep)
 
     candidates = [

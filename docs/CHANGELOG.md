@@ -2,6 +2,15 @@
 
 ## 2026-07-15
 
+### LLM call-count reduction (branch: feature/reduce-llm-call-count)
+
+- Goal: cut paid LLM call count for financial efficiency. Same token volume costs more when split across more calls, and the 50-sample baseline (`novelty-real-50-20260715`) spent ~72% of its calls on the review/revision/re-review stages, with revision and re-review running at ~1 item/call.
+- Root-caused the empty-`gpt-5.5` failure from `production-final-100-20260715-01` (251 reviewer errors) before touching batch sizes. Trace evidence: every empty response consumed real output tokens (min 818, p50 1490) with p50 latency ~200s at concurrency 4, and errors occurred at every batch size down to single items (batch-size distribution `{4:17, 2:47, 1:95, 0:92}`). Conclusion: the failure is driven by reviewer **concurrency**, not batch size — recursive bisection cannot repair it and only amplifies cost.
+- Tier 1 (structural, offline-testable): restructured `_process_pending_candidates` into phased pooling. Renamed `_process_candidate_batch`/`_review_candidate_batch`/`_revision_candidate_batch`/`_rereview_candidate_batch` to `_answer_stage`/`_review_stage`/`_revision_stage`/`_rereview_stage`; each now returns the items needing the next stage instead of triggering it inline, and `_process_chunk` pools those items across the whole processing chunk before batching. This lets `revision_batch_size` and `rereview_batch_size` actually fill up. Every routing/validation/bisection/fallback decision is unchanged; only the batching boundary moved from the parent batch to the chunk.
+- Tier 2 (config): added `large_run_review_batch_size` (default 3) so the >30-sample reviewer batch size is a dial separate from the concurrency=1 safety lock, which stays fixed. Applied to both review and re-review. Mirrored in `config/pipeline.yaml`.
+- Validation (`perf-pooling-50-20260715`, committed defaults): revision_batch 16→6, rereview_batch 16→3, review_batch 27→15, ChatGPT calls 43→27, avg tokens/generated 4204→3439, `acceptance_rate=0.96`, `revision_success_rate=1.0`. Critically, `reviewer_empty_response_errors=0` and zero `business_reviewer` errors — batch size 3 did not reintroduce the empty-JSON failure, confirming the concurrency root cause. The run's 20 technical errors were all `answer_writer` (DeepSeek) `APIConnectionError`s during a transient connectivity window, not reviewer or batch-size failures; the bisection fallback self-healed them (48/50 accepted).
+- Offline verification: 32 tests and Ruff checks pass. Updated `test_large_run_throttles_reviewer_batch_size` and `test_large_run_processes_candidates_in_segments` for the renamed phased entry points.
+
 ### Candidate novelty filtering (branch: feature/crossllm-novelty-filter)
 
 - Added a deterministic candidate novelty/dedupe filter so generation can reject near-duplicate questions against both the current run and a historical training-library snapshot, reducing paraphrase redundancy before any paid answer/review calls.

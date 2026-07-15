@@ -91,10 +91,16 @@ class DataForgePipeline:
             estimated_generation_batches + 2,
         )
         if requested_count > 30:
+            # Concurrency is the proven safety lever for the reviewer empty-JSON
+            # failure mode, so it stays locked at 1. The batch size is a separate,
+            # configurable dial (see large_run_review_batch_size).
             self.reviewer_semaphore = asyncio.Semaphore(1)
-            self.effective_review_batch_size = min(2, self.config.pipeline.review_batch_size)
+            large_batch = self.config.pipeline.large_run_review_batch_size
+            self.effective_review_batch_size = min(
+                large_batch, self.config.pipeline.review_batch_size
+            )
             self.effective_rereview_batch_size = min(
-                2, self.config.pipeline.rereview_batch_size
+                large_batch, self.config.pipeline.rereview_batch_size
             )
             self.effective_processing_chunk_size = 20
         else:
@@ -531,7 +537,15 @@ class DataForgePipeline:
                 initial_answer,
             )
 
-    async def _process_candidate_batch(self, candidates: list[CandidateQuestion]) -> None:
+    async def _answer_stage(
+        self, candidates: list[CandidateQuestion]
+    ) -> list[tuple[CandidateQuestion, TargetAnswer]]:
+        """Generate answers for a batch and return items that need business review.
+
+        Fallbacks (missing/duplicate answers) are resolved inline via the
+        single-candidate path; deterministic failures route to manual review. Only
+        items that still need a reviewer call are returned to be pooled and batched.
+        """
         try:
             system, user = answer_batch_prompt(self.domain, candidates)
             batch = await self._call_json(
@@ -545,13 +559,13 @@ class DataForgePipeline:
         except Exception:
             if len(candidates) == 1:
                 await self._process_candidate(candidates[0])
-                return
+                return []
             midpoint = len(candidates) // 2
-            await asyncio.gather(
-                self._process_candidate_batch(candidates[:midpoint]),
-                self._process_candidate_batch(candidates[midpoint:]),
+            halves = await asyncio.gather(
+                self._answer_stage(candidates[:midpoint]),
+                self._answer_stage(candidates[midpoint:]),
             )
-            return
+            return [item for half in halves for item in half]
 
         expected = {candidate.sample_id for candidate in candidates}
         counts = Counter(item.sample_id for item in batch.items)
@@ -576,17 +590,22 @@ class DataForgePipeline:
                 continue
             review_items.append((candidate, answer))
 
+        # Fallbacks run their own full single-candidate path (review + revision);
+        # they are terminal here and not pooled into the batched review stage.
         await asyncio.gather(
-            *(self._process_candidate(candidate) for candidate in fallbacks),
-            *(
-                self._review_candidate_batch(chunk)
-                for chunk in self._chunks(review_items, self.effective_review_batch_size)
-            ),
+            *(self._process_candidate(candidate) for candidate in fallbacks)
         )
+        return review_items
 
-    async def _review_candidate_batch(
+    async def _review_stage(
         self, items: list[tuple[CandidateQuestion, TargetAnswer]]
-    ) -> None:
+    ) -> list[tuple[CandidateQuestion, TargetAnswer, BusinessReview]]:
+        """Review a batch and return items that need revision.
+
+        Items that pass, fail terminally, or cannot be revised are finished inline.
+        Only revise-decision items are returned so the orchestrator can pool them
+        across the whole processing chunk before batching the revision stage.
+        """
         try:
             system, user = review_batch_prompt(self.domain, items)
             batch = await self._call_json(
@@ -601,7 +620,7 @@ class DataForgePipeline:
             if len(items) == 1:
                 candidate, answer = items[0]
                 await self._finish_candidate_safely(candidate, answer, None)
-                return
+                return []
             if self._is_empty_json_failure(exc, None):
                 await asyncio.gather(
                     *(
@@ -609,13 +628,13 @@ class DataForgePipeline:
                         for candidate, answer in items
                     )
                 )
-                return
+                return []
             midpoint = len(items) // 2
-            await asyncio.gather(
-                self._review_candidate_batch(items[:midpoint]),
-                self._review_candidate_batch(items[midpoint:]),
+            halves = await asyncio.gather(
+                self._review_stage(items[:midpoint]),
+                self._review_stage(items[midpoint:]),
             )
-            return
+            return [item for half in halves for item in half]
 
         expected = {candidate.sample_id for candidate, _ in items}
         counts = Counter(item.sample_id for item in batch.items)
@@ -641,19 +660,18 @@ class DataForgePipeline:
                 revision_items.append((candidate, answer, review))
             else:
                 tasks.append(self._finish_candidate_safely(candidate, answer, review))
-        await asyncio.gather(
-            *tasks,
-            *(
-                self._revision_candidate_batch(chunk)
-                for chunk in self._chunks(
-                    revision_items, self.config.pipeline.revision_batch_size
-                )
-            ),
-        )
+        await asyncio.gather(*tasks)
+        return revision_items
 
-    async def _revision_candidate_batch(
+    async def _revision_stage(
         self, items: list[tuple[CandidateQuestion, TargetAnswer, BusinessReview]]
-    ) -> None:
+    ) -> list[tuple[CandidateQuestion, TargetAnswer, TargetAnswer]]:
+        """Revise a batch and return items that need re-review.
+
+        Missing/invalid revisions are finished inline; only successfully revised,
+        deterministically-valid items are returned so the orchestrator can pool them
+        across the chunk before batching the re-review stage.
+        """
         try:
             system, user = revision_batch_prompt(self.domain, items)
             batch = await self._call_json(
@@ -668,13 +686,13 @@ class DataForgePipeline:
             if len(items) == 1:
                 candidate, answer, review = items[0]
                 await self._finish_candidate_safely(candidate, answer, review)
-                return
+                return []
             midpoint = len(items) // 2
-            await asyncio.gather(
-                self._revision_candidate_batch(items[:midpoint]),
-                self._revision_candidate_batch(items[midpoint:]),
+            halves = await asyncio.gather(
+                self._revision_stage(items[:midpoint]),
+                self._revision_stage(items[midpoint:]),
             )
-            return
+            return [item for half in halves for item in half]
 
         expected = {candidate.sample_id for candidate, _, _ in items}
         counts = Counter(item.sample_id for item in batch.items)
@@ -696,17 +714,10 @@ class DataForgePipeline:
                 continue
             rereview_items.append((candidate, initial_answer, revised))
 
-        await asyncio.gather(
-            *fallback_tasks,
-            *(
-                self._rereview_candidate_batch(chunk)
-                for chunk in self._chunks(
-                    rereview_items, self.effective_rereview_batch_size
-                )
-            ),
-        )
+        await asyncio.gather(*fallback_tasks)
+        return rereview_items
 
-    async def _rereview_candidate_batch(
+    async def _rereview_stage(
         self, items: list[tuple[CandidateQuestion, TargetAnswer, TargetAnswer]]
     ) -> None:
         review_inputs = [(candidate, revised) for candidate, _, revised in items]
@@ -739,8 +750,8 @@ class DataForgePipeline:
                 return
             midpoint = len(items) // 2
             await asyncio.gather(
-                self._rereview_candidate_batch(items[:midpoint]),
-                self._rereview_candidate_batch(items[midpoint:]),
+                self._rereview_stage(items[:midpoint]),
+                self._rereview_stage(items[midpoint:]),
             )
             return
 
@@ -809,14 +820,45 @@ class DataForgePipeline:
             pending, max(1, self.effective_processing_chunk_size)
         )
         for index, chunk in enumerate(processing_chunks):
-            answer_batches = self._chunks(
-                chunk, self.config.pipeline.answer_batch_size
-            )
-            await asyncio.gather(
-                *(self._process_candidate_batch(batch) for batch in answer_batches)
-            )
+            await self._process_chunk(chunk)
             if index < len(processing_chunks) - 1 and self.requested_count > 30:
                 await asyncio.sleep(3)
+
+    async def _process_chunk(self, chunk: list[CandidateQuestion]) -> None:
+        """Run each stage across the whole chunk before advancing to the next.
+
+        Pooling revision and re-review items across the entire chunk (instead of
+        within each small parent batch) lets ``revision_batch_size`` and
+        ``rereview_batch_size`` actually fill up, cutting the number of paid calls.
+        Every routing/validation/bisection decision is unchanged; only the batching
+        boundary moved from the parent batch to the chunk.
+        """
+        answer_batches = self._chunks(chunk, self.config.pipeline.answer_batch_size)
+        review_nested = await asyncio.gather(
+            *(self._answer_stage(batch) for batch in answer_batches)
+        )
+        review_items = [item for sub in review_nested for item in sub]
+
+        review_batches = self._chunks(review_items, self.effective_review_batch_size)
+        revision_nested = await asyncio.gather(
+            *(self._review_stage(batch) for batch in review_batches)
+        )
+        revision_items = [item for sub in revision_nested for item in sub]
+
+        revision_batches = self._chunks(
+            revision_items, self.config.pipeline.revision_batch_size
+        )
+        rereview_nested = await asyncio.gather(
+            *(self._revision_stage(batch) for batch in revision_batches)
+        )
+        rereview_items = [item for sub in rereview_nested for item in sub]
+
+        rereview_batches = self._chunks(
+            rereview_items, self.effective_rereview_batch_size
+        )
+        await asyncio.gather(
+            *(self._rereview_stage(batch) for batch in rereview_batches)
+        )
 
     def _manual(
         self,

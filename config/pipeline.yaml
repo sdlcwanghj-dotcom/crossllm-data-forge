@@ -51,6 +51,7 @@ pipeline:
   review_batch_size: 4
   revision_batch_size: 4
   rereview_batch_size: 4
+  large_run_review_batch_size: 3
   concurrency: 4
   max_generation_attempts: 8
   max_revision_rounds: 1
