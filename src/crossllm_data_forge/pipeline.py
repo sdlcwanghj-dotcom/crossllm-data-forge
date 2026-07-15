@@ -254,9 +254,17 @@ class DataForgePipeline:
         ]
         by_id = {candidate.sample_id: candidate for candidate in existing}
         novelty_index = self._novelty_index_for_candidates(existing)
+        # Rejections already persisted (by an earlier session of this run) so a resume
+        # or an intra-run repeated candidate is not double-logged. Mirrors the by_id
+        # dedupe used for candidates.jsonl and keeps report metrics resume-idempotent.
+        logged_novelty_rejections = {
+            record["sample_id"]
+            for record in self.store.read_jsonl("novelty_rejections.jsonl")
+            if record.get("sample_id")
+        }
         attempts = 0
         stall_batches = 0
-        novelty_rejected_this_run = 0
+        novelty_rejection_events = 0
         options = self.config.pipeline
         self._generation_shortfall = None
 
@@ -292,22 +300,27 @@ class DataForgePipeline:
                 if novelty_index is not None:
                     decision = novelty_index.evaluate(candidate)
                     if not decision.accepted:
-                        novelty_rejected_this_run += 1
-                        self.store.append(
-                            "novelty_rejections.jsonl",
-                            {
-                                "sample_id": candidate.sample_id,
-                                "reason": decision.reason,
-                                "top_similarity": round(decision.top_similarity, 4),
-                                "matched_sample_id": decision.matched_sample_id,
-                                "matched_source_run_id": decision.matched_source_run_id,
-                                "matched_scenario": decision.matched_scenario,
-                                "matched_user_input": decision.matched_user_input,
-                                "exact_key": decision.exact_key,
-                                "structure_key": decision.structure_key,
-                                "candidate": candidate.model_dump(),
-                            },
-                        )
+                        # Count every rejection event so the stall/shortfall levers see
+                        # the true novelty pressure this session, but persist each
+                        # rejected sample_id at most once to keep report metrics clean.
+                        novelty_rejection_events += 1
+                        if candidate.sample_id not in logged_novelty_rejections:
+                            logged_novelty_rejections.add(candidate.sample_id)
+                            self.store.append(
+                                "novelty_rejections.jsonl",
+                                {
+                                    "sample_id": candidate.sample_id,
+                                    "reason": decision.reason,
+                                    "top_similarity": round(decision.top_similarity, 4),
+                                    "matched_sample_id": decision.matched_sample_id,
+                                    "matched_source_run_id": decision.matched_source_run_id,
+                                    "matched_scenario": decision.matched_scenario,
+                                    "matched_user_input": decision.matched_user_input,
+                                    "exact_key": decision.exact_key,
+                                    "structure_key": decision.structure_key,
+                                    "candidate": candidate.model_dump(),
+                                },
+                            )
                         continue
                 by_id[candidate.sample_id] = candidate
                 if novelty_index is not None:
@@ -334,8 +347,8 @@ class DataForgePipeline:
             # already produced instead of raising and dead-locking every resume.
             novelty_dominant = (
                 novelty_index is not None
-                and novelty_rejected_this_run > 0
-                and (requested_count - len(by_id)) <= novelty_rejected_this_run
+                and novelty_rejection_events > 0
+                and (requested_count - len(by_id)) <= novelty_rejection_events
             )
             if by_id and options.novelty_allow_shortfall and novelty_dominant:
                 self._generation_shortfall = {
@@ -343,7 +356,7 @@ class DataForgePipeline:
                     "requested_count": requested_count,
                     "generated_candidates": len(by_id),
                     "attempts": attempts,
-                    "novelty_rejected_this_run": novelty_rejected_this_run,
+                    "novelty_rejection_events": novelty_rejection_events,
                     "stalled": stall_batches >= options.novelty_stall_batches,
                 }
             else:

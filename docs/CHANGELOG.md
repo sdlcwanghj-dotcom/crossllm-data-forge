@@ -25,6 +25,13 @@
 - Added `generation_shortfall` to `report.json` (null on complete runs).
 - Added regression tests for all three levers: attempt-budget inflation, graceful degradation on novelty saturation, and the hard-fail path when shortfall is disallowed. Offline verification now passes 30 tests and Ruff checks.
 
+### Resume-idempotent novelty rejection logging (branch: feature/crossllm-novelty-filter)
+
+- Root-caused a diagnostic-accuracy defect: `novelty_rejections.jsonl` was never read back at the start of `generate_candidates`, so a candidate rejected in an earlier session (on resume) or repeated by the generator within a single run was appended again on every encounter. This inflated the `novelty_rejected`, `novelty_rejection_by_reason` and `novelty_rejection_rate` report metrics. Data products (`accepted.jsonl`, `sft_train.jsonl`, `preference_pairs.jsonl`) were never affected because they dedupe by `sample_id`. The graceful-degradation change above made this more visible, since a novelty-saturated run now completes and can be resumed instead of hard-failing.
+- Fix: `generate_candidates` now loads the set of already-logged rejection `sample_id`s once at start and appends a rejection line at most once per `sample_id`, mirroring the existing `by_id` dedupe for `candidates.jsonl` and preserving append-only artifact semantics (no file rewrite).
+- Kept the in-session rejection counter counting every rejection event (renamed `novelty_rejection_events`) so the stall (lever B) and shortfall-dominance (lever C) decisions still see the true novelty pressure; only the persisted log and the metrics derived from it are deduplicated. The `generation_shortfall` object now reports `novelty_rejection_events` instead of the former `novelty_rejected_this_run`.
+- Added a regression test that runs a novelty-saturated run to a shortfall, then resumes the same run-id and asserts the on-disk rejection line count and `novelty_rejected` metric stay at 1. Offline verification now passes 31 tests and Ruff checks.
+
 ### 100-sample production validation and stabilization
 
 - Ran `production-final-100-20260715-01` to test whether the 30-sample stable configuration scaled to a 100-sample local production run.

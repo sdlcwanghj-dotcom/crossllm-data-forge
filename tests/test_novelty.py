@@ -385,12 +385,16 @@ async def test_pipeline_degrades_on_novelty_saturation(tmp_path: Path) -> None:
     # Only the single novel candidate survives; the run does not raise.
     assert report["generated_candidates"] == 1
     assert report["accepted"] == 1
-    assert report["novelty_rejected"] >= 2
+    # The repeated duplicate is rejected on every batch but logged only once, so the
+    # on-disk metric counts distinct rejected candidates while the shortfall dict keeps
+    # the raw event count that drives the stall/shortfall levers.
+    assert report["novelty_rejected"] == 1
     shortfall = report["generation_shortfall"]
     assert shortfall is not None
     assert shortfall["reason"] == "novelty_saturation"
     assert shortfall["requested_count"] == 3
     assert shortfall["generated_candidates"] == 1
+    assert shortfall["novelty_rejection_events"] >= 2
     assert shortfall["stalled"] is True
     # Stall detection must stop well before the inflated attempt budget is spent.
     assert pipeline.clients["question_generator"].calls <= pipeline.max_generation_attempts
@@ -413,3 +417,44 @@ async def test_pipeline_raises_when_shortfall_disallowed(tmp_path: Path) -> None
     pipeline = DataForgePipeline(tmp_path, config, domain, _novelty_clients(), "novelty-hard")
     with pytest.raises(RuntimeError):
         await pipeline.run(3)
+
+
+def _read_lines(path: Path) -> list[str]:
+    return [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+@pytest.mark.asyncio
+async def test_novelty_rejections_are_not_double_logged_on_resume(tmp_path: Path) -> None:
+    """#2: a rejected candidate is persisted at most once across resume/intra-run repeats."""
+    library_path = _write_mock_library(tmp_path)
+
+    def build_config():
+        config = load_config(ROOT)
+        config.pipeline.glm_audit_rate = 0
+        config.pipeline.novelty_enabled = True
+        config.pipeline.novelty_library_path = library_path
+        config.pipeline.novelty_recent_window = 50
+        config.pipeline.novelty_structure_cap_per_run = 10
+        config.pipeline.novelty_structure_cap_recent = 10
+        config.pipeline.novelty_stall_batches = 2
+        config.pipeline.novelty_allow_shortfall = True
+        return config
+
+    domain = DomainPack.load(ROOT, build_config().domain)
+    rejections_path = (
+        tmp_path / "data" / "runs" / "novelty-resume" / "novelty_rejections.jsonl"
+    )
+
+    first = DataForgePipeline(tmp_path, build_config(), domain, _novelty_clients(), "novelty-resume")
+    report_one = await first.run(3)
+    assert report_one["novelty_rejected"] == 1
+    assert len(_read_lines(rejections_path)) == 1
+
+    # Resume the same run-id: the generator repeats the already-rejected candidate, but
+    # it must not be appended again, so the on-disk metric stays stable.
+    second = DataForgePipeline(
+        tmp_path, build_config(), domain, _novelty_clients(), "novelty-resume"
+    )
+    report_two = await second.run(3)
+    assert report_two["novelty_rejected"] == 1
+    assert len(_read_lines(rejections_path)) == 1
