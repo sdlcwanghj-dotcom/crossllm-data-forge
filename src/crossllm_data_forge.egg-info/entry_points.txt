@@ -1,0 +1,2 @@
+[console_scripts]
+crossllm-data-forge = crossllm_data_forge.cli:main

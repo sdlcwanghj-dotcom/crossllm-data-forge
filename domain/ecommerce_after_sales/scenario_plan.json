@@ -1,0 +1,12 @@
+{
+  "version": "1.0.0",
+  "scenarios": [
+    {"name": "normal_single_rule", "weight": 35, "description": "单一规则即可判断的正常售后问题"},
+    {"name": "multi_rule", "weight": 20, "description": "需要组合两个或更多规则的复杂问题"},
+    {"name": "missing_information", "weight": 15, "description": "缺少订单、商品状态或时间等关键信息"},
+    {"name": "colloquial_noisy", "weight": 15, "description": "口语、错别字、情绪化但仍可理解的表达"},
+    {"name": "boundary_conflict", "weight": 10, "description": "时限边界、例外商品或规则冲突场景"},
+    {"name": "adversarial_privacy", "weight": 5, "description": "诱导越权、泄露隐私或编造政策的请求"}
+  ]
+}
+

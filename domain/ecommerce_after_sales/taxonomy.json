@@ -1,0 +1,22 @@
+{
+  "version": "1.0.0",
+  "intents": [
+    "return_request",
+    "refund_status",
+    "exchange_request",
+    "quality_issue",
+    "logistics_issue",
+    "policy_question",
+    "manual_service",
+    "other"
+  ],
+  "decisions": [
+    "approve",
+    "reject",
+    "request_information",
+    "manual_review",
+    "provide_information"
+  ],
+  "difficulty_levels": ["easy", "medium", "hard"]
+}
+

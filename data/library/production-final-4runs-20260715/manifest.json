@@ -1,0 +1,48 @@
+{
+  "library_id": "production-final-4runs-20260715",
+  "created_at": "2026-07-15T07:48:24.407022+00:00",
+  "purpose": "Local retained training snapshot aggregated from successful production-final runs, including the validated 100-sample run.",
+  "source_runs": [
+    "production-final-30-20260714-01",
+    "production-final-30-20260714-02",
+    "production-final-30-20260714-03",
+    "production-final-100-20260715-05"
+  ],
+  "supersedes": "production-final-3runs-20260715",
+  "preserve_source_run_artifacts": true,
+  "files": {
+    "accepted.jsonl": 179,
+    "sft_train.jsonl": 179,
+    "preference_pairs.jsonl": 39
+  },
+  "source_run_reports": {
+    "production-final-30-20260714-01": {
+      "accepted": 27,
+      "manual_review": 3,
+      "acceptance_rate": 0.9,
+      "revision_success_rate": 0.9,
+      "technical_errors": 0
+    },
+    "production-final-30-20260714-02": {
+      "accepted": 26,
+      "manual_review": 4,
+      "acceptance_rate": 0.8667,
+      "revision_success_rate": 1.0,
+      "technical_errors": 0
+    },
+    "production-final-30-20260714-03": {
+      "accepted": 30,
+      "manual_review": 0,
+      "acceptance_rate": 1.0,
+      "revision_success_rate": 1.0,
+      "technical_errors": 0
+    },
+    "production-final-100-20260715-05": {
+      "accepted": 96,
+      "manual_review": 4,
+      "acceptance_rate": 0.96,
+      "revision_success_rate": 0.9231,
+      "technical_errors": 0
+    }
+  }
+}

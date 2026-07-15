@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TargetAnswer",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["intent", "decision", "rule_ids", "missing_information", "response", "evidence_summary"],
+  "properties": {
+    "intent": {"type": "string"},
+    "decision": {"type": "string"},
+    "rule_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
+    "missing_information": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "response": {"type": "string", "minLength": 2},
+    "evidence_summary": {"type": "string", "minLength": 2}
+  }
+}
+

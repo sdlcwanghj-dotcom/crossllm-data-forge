@@ -1,0 +1,10 @@
+jsonschema<5,>=4.23
+openai<2,>=1.68
+pydantic<3,>=2.10
+python-dotenv<2,>=1.0
+PyYAML<7,>=6.0
+
+[dev]
+pytest<9,>=8.3
+pytest-asyncio<1,>=0.25
+ruff<1,>=0.11
