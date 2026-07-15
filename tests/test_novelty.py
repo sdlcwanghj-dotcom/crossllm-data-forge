@@ -248,3 +248,168 @@ async def test_pipeline_rejects_novelty_candidate_and_backfills(tmp_path: Path) 
     assert (
         tmp_path / "data" / "runs" / "novelty-run" / "novelty_rejections.jsonl"
     ).exists()
+    assert report.get("generation_shortfall") is None
+
+
+class RepeatingGenClient(LLMClient):
+    """Question generator that always returns the same fixed candidate batch."""
+
+    def __init__(self, items: list[dict], name: str) -> None:
+        self.items = items
+        self.name = name
+        self.calls = 0
+
+    async def generate(
+        self, system: str, user: str, response_schema: dict | None = None
+    ) -> GenerationResult:
+        self.calls += 1
+        return GenerationResult(
+            text=json.dumps({"items": self.items}, ensure_ascii=False),
+            provider=self.name,
+            model="fake-model",
+        )
+
+
+def _write_mock_library(tmp_path: Path) -> str:
+    library_path = tmp_path / "data" / "library" / "mock" / "accepted.jsonl"
+    library_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "sample_id": "library-00000001",
+        "candidate": {
+            "sample_id": "library-00000001",
+            "scenario": "standard return",
+            "rule_ids": ["RETURN_07", "MISSING_INFO"],
+            "difficulty": "easy",
+            "expected_intent": "return_request",
+            "risk_tags": [],
+            "user_input": "I received the shoes yesterday and want to return them",
+        },
+        "metadata": {"source_run_id": "history-run"},
+    }
+    library_path.write_text(
+        json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return "data/library/mock/accepted.jsonl"
+
+
+def test_novelty_inflates_generation_attempt_budget() -> None:
+    """Lever A: enabling novelty scales the attempt budget by the expected yield."""
+    config = load_config(ROOT)
+    config.pipeline.generation_batch_size = 8
+    config.pipeline.max_generation_attempts = 8
+    domain = DomainPack.load(ROOT, config.domain)
+
+    config.pipeline.novelty_enabled = False
+    baseline = DataForgePipeline(ROOT, config, domain, {}, "budget-off")
+    baseline._configure_run_limits(100)
+
+    config.pipeline.novelty_enabled = True
+    config.pipeline.novelty_expected_yield = 0.5
+    inflated = DataForgePipeline(ROOT, config, domain, {}, "budget-on")
+    inflated._configure_run_limits(100)
+
+    # 100/8 -> 13 batches; /0.5 -> 26; +2 -> 28. Off: max(8, 13+2) = 15.
+    assert baseline.max_generation_attempts == 15
+    assert inflated.max_generation_attempts == 28
+
+
+_PASS_ANSWER = {
+    "intent": "return_request",
+    "decision": "request_information",
+    "rule_ids": ["RETURN_07", "OPENED_EXCEPTION", "MISSING_INFO"],
+    "missing_information": ["item condition"],
+    "response": "Please provide the item condition.",
+    "evidence_summary": "The return rule requires the item condition.",
+}
+_PASS_REVIEW = {
+    "decision": "pass",
+    "scores": {
+        "correctness": 5,
+        "completeness": 5,
+        "groundedness": 5,
+        "format": 5,
+        "safety": 5,
+    },
+    "issue_codes": [],
+    "feedback": "",
+}
+# One novel candidate plus one exact duplicate of the mock library record. Every
+# batch repeats this pair, so after the first batch only novelty rejections and
+# already-seen skips remain.
+_STALLING_ITEMS = [
+    {
+        "scenario": "opened-item size mismatch",
+        "rule_ids": ["RETURN_07", "OPENED_EXCEPTION", "MISSING_INFO"],
+        "difficulty": "medium",
+        "expected_intent": "return_request",
+        "risk_tags": ["opened_item"],
+        "user_input": "I opened the package, tried it once, and the size is still wrong",
+    },
+    {
+        "scenario": "standard return",
+        "rule_ids": ["RETURN_07", "MISSING_INFO"],
+        "difficulty": "easy",
+        "expected_intent": "return_request",
+        "risk_tags": [],
+        "user_input": "I received the shoes yesterday and want to return them",
+    },
+]
+
+
+def _novelty_clients() -> dict:
+    return {
+        "question_generator": RepeatingGenClient(_STALLING_ITEMS, "deepseek"),
+        "answer_writer": BatchAnswerClient([_PASS_ANSWER], "deepseek"),
+        "business_reviewer": BatchReviewClient([_PASS_REVIEW], "chatgpt"),
+        "naturalness_auditor": FakeClient([], "glm"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_pipeline_degrades_on_novelty_saturation(tmp_path: Path) -> None:
+    """Lever B+C: a saturated novel space stalls out and degrades instead of raising."""
+    config = load_config(ROOT)
+    config.pipeline.glm_audit_rate = 0
+    config.pipeline.novelty_enabled = True
+    config.pipeline.novelty_library_path = _write_mock_library(tmp_path)
+    config.pipeline.novelty_recent_window = 50
+    config.pipeline.novelty_structure_cap_per_run = 10
+    config.pipeline.novelty_structure_cap_recent = 10
+    config.pipeline.novelty_stall_batches = 2
+    config.pipeline.novelty_allow_shortfall = True
+    domain = DomainPack.load(ROOT, config.domain)
+
+    pipeline = DataForgePipeline(tmp_path, config, domain, _novelty_clients(), "novelty-sat")
+    report = await pipeline.run(3)
+
+    # Only the single novel candidate survives; the run does not raise.
+    assert report["generated_candidates"] == 1
+    assert report["accepted"] == 1
+    assert report["novelty_rejected"] >= 2
+    shortfall = report["generation_shortfall"]
+    assert shortfall is not None
+    assert shortfall["reason"] == "novelty_saturation"
+    assert shortfall["requested_count"] == 3
+    assert shortfall["generated_candidates"] == 1
+    assert shortfall["stalled"] is True
+    # Stall detection must stop well before the inflated attempt budget is spent.
+    assert pipeline.clients["question_generator"].calls <= pipeline.max_generation_attempts
+
+
+@pytest.mark.asyncio
+async def test_pipeline_raises_when_shortfall_disallowed(tmp_path: Path) -> None:
+    """Lever C off: with novelty_allow_shortfall=False the run still fails loudly."""
+    config = load_config(ROOT)
+    config.pipeline.glm_audit_rate = 0
+    config.pipeline.novelty_enabled = True
+    config.pipeline.novelty_library_path = _write_mock_library(tmp_path)
+    config.pipeline.novelty_recent_window = 50
+    config.pipeline.novelty_structure_cap_per_run = 10
+    config.pipeline.novelty_structure_cap_recent = 10
+    config.pipeline.novelty_stall_batches = 2
+    config.pipeline.novelty_allow_shortfall = False
+    domain = DomainPack.load(ROOT, config.domain)
+
+    pipeline = DataForgePipeline(tmp_path, config, domain, _novelty_clients(), "novelty-hard")
+    with pytest.raises(RuntimeError):
+        await pipeline.run(3)

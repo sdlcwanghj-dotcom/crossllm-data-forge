@@ -48,6 +48,9 @@ class PipelineOptions(BaseModel):
     novelty_structure_cap_recent: int = Field(default=6, ge=1, le=1000)
     novelty_similarity_reject: float = Field(default=0.97, ge=0, le=1)
     novelty_similarity_structure_reject: float = Field(default=0.94, ge=0, le=1)
+    novelty_expected_yield: float = Field(default=0.5, gt=0, le=1)
+    novelty_allow_shortfall: bool = True
+    novelty_stall_batches: int = Field(default=3, ge=1, le=1000)
 
 
 class AppConfig(BaseModel):

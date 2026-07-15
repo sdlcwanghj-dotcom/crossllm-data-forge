@@ -71,6 +71,27 @@ Provider-specific fine-tuning formats should be derived from this file in a sepa
 
 These are model-derived preferences, not human gold labels. Keep that provenance in downstream experiments.
 
+## Novelty rejection
+
+`novelty_rejections.jsonl` is written only when candidate novelty filtering is enabled (`novelty_enabled: true`) and a candidate is rejected at the generation stage:
+
+```json
+{
+  "sample_id": "...",
+  "reason": "similarity_reject",
+  "top_similarity": 0.9734,
+  "matched_sample_id": "library-00000001",
+  "matched_source_run_id": "history-run",
+  "matched_scenario": "standard return",
+  "matched_user_input": "...",
+  "exact_key": "scenario|normalized-input",
+  "structure_key": "scenario|intent|sorted-rule-ids",
+  "candidate": {"...": "the rejected CandidateQuestion"}
+}
+```
+
+`reason` is one of `exact_duplicate`, `structure_cap_per_run`, `structure_cap_recent`, `similarity_reject` or `similarity_structure_reject`. These are deterministic dedupe rejections, not business-quality failures, and are kept separate from `manual_review.jsonl` and `generation_rejections.jsonl`.
+
 ## Train/evaluation split
 
 This repository does not automatically create a gold evaluation set. For a credible portfolio experiment, manually review 100 to 200 samples and split by scenario and rule combination rather than randomly splitting paraphrases. Store human labels outside generated run artifacts so reruns cannot overwrite them.

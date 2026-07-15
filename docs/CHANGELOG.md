@@ -2,6 +2,29 @@
 
 ## 2026-07-15
 
+### Candidate novelty filtering (branch: feature/crossllm-novelty-filter)
+
+- Added a deterministic candidate novelty/dedupe filter so generation can reject near-duplicate questions against both the current run and a historical training-library snapshot, reducing paraphrase redundancy before any paid answer/review calls.
+- Added `src/crossllm_data_forge/novelty.py` with `NoveltyIndex`, which combines an exact key (`scenario|normalized_user_input`), a structure key (`scenario|expected_intent|sorted_rule_ids`) and 2/3-gram cosine similarity over a scenario/intent/rules/difficulty/risk/user-input feature string.
+- Implemented five rejection reasons: `exact_duplicate`, `structure_cap_per_run`, `structure_cap_recent`, `similarity_reject` and `similarity_structure_reject`. The structure-scoped similarity threshold is lower than the global one so same-structure paraphrases are pruned more aggressively.
+- The index loads the recent window of a historical library (`accepted.jsonl`), seeds already-generated current-run candidates on resume, and records each accepted candidate as it is generated so intra-run duplicates are caught.
+- Wired the filter into `generate_candidates` in `src/crossllm_data_forge/pipeline.py`: rejected candidates are written to a new `novelty_rejections.jsonl` artifact with the matched sample, similarity score and both keys, and are skipped without consuming the generation attempt budget's downstream stages.
+- Added report metrics `novelty_rejected`, `novelty_rejection_by_reason` and `novelty_rejection_rate`.
+- Added seven `PipelineOptions` fields in `src/crossllm_data_forge/config.py`: `novelty_enabled` (default `false`), `novelty_library_path`, `novelty_recent_window` (default 500), `novelty_structure_cap_per_run` (default 2), `novelty_structure_cap_recent` (default 6), `novelty_similarity_reject` (default 0.97) and `novelty_similarity_structure_reject` (default 0.94), and mirrored them in `config/pipeline.yaml` with novelty disabled by default.
+- Added `tests/test_novelty.py` covering exact/structure/similarity rejection paths, library loading and current-run seeding. Offline verification now passes 27 tests and Ruff checks.
+- Validated the logic on two mock smoke runs with `glm_audit_rate=0` and no real token spend: `novelty-smoke-20260715-01` and `novelty-smoke-20260715-02`. The second run used a lowered `0.82` similarity threshold against a mock library and correctly rejected one candidate at cosine similarity `0.9734` via `similarity_reject`.
+- Status: the feature is implemented, offline-tested and mock-validated only. It has not yet run end-to-end against a real paid production batch, and it remains disabled by default (`novelty_enabled: false`) pending that validation.
+
+### Novelty generation-budget hardening (branch: feature/crossllm-novelty-filter)
+
+- Root-caused a latent failure in the novelty filter: novelty rejections do not add to the candidate pool but still consume a generation attempt, while `max_generation_attempts` was only `estimated_batches + 2`. Combined with the aggressive default caps, an enabled novelty run could exhaust its attempt budget and raise `RuntimeError`, and because rejected candidates are never persisted to `candidates.jsonl`, every resume re-hit the same wall and dead-locked the run.
+- Lever A: `_configure_run_limits` now scales the generation attempt budget by `novelty_expected_yield` when novelty is enabled, so a run genuinely retries enough before giving up. Runs with novelty disabled keep the previous `estimated_batches + 2` budget unchanged.
+- Lever B: added stall detection in `generate_candidates` so consecutive batches that add zero accepted candidates stop generation after `novelty_stall_batches` instead of burning paid generation calls against a saturated novel space.
+- Lever C: when the shortfall is fully explained by novelty rejections and `novelty_allow_shortfall` is true, the run now degrades gracefully — it proceeds with the candidates already produced and records a `generation_shortfall` object in `report.json` — instead of raising. Shortfalls that are not novelty-dominant (for example provider flakiness or mass deterministic-validation failures) still raise loudly. Setting `novelty_allow_shortfall=false` restores the hard-fail behavior.
+- Added three `PipelineOptions` fields (mirrored in `config/pipeline.yaml`): `novelty_expected_yield` (default 0.5), `novelty_allow_shortfall` (default true) and `novelty_stall_batches` (default 3).
+- Added `generation_shortfall` to `report.json` (null on complete runs).
+- Added regression tests for all three levers: attempt-budget inflation, graceful degradation on novelty saturation, and the hard-fail path when shortfall is disallowed. Offline verification now passes 30 tests and Ruff checks.
+
 ### 100-sample production validation and stabilization
 
 - Ran `production-final-100-20260715-01` to test whether the 30-sample stable configuration scaled to a 100-sample local production run.

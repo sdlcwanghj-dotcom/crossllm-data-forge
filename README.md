@@ -14,7 +14,7 @@
 要求 Python 3.11 或更高版本。
 
 ```powershell
-cd D:\OPD_7B-1.5B\crossllm-data-forge
+cd D:\crossllm-data-forge
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
@@ -97,6 +97,7 @@ flowchart LR
 | `preference_pairs.jsonl` | 回修前后的 chosen/rejected 数据 |
 | `manual_review.jsonl` | 模型分歧、格式失败或低分样本 |
 | `generation_rejections.jsonl` | 出题阶段未通过确定性检查的样本 |
+| `novelty_rejections.jsonl` | 启用新颖度过滤时，出题阶段被去重或判定为重复的候选及命中原因 |
 | `batch_warnings.jsonl` | 批量响应出现遗漏、重复或未知 `sample_id` 时的诊断记录 |
 | `audit_warnings.jsonl` | 非强制 GLM 抽检调用失败记录 |
 | `report.json` | 通过率、人工复核原因、各供应商调用次数和 Token 汇总 |
@@ -113,6 +114,8 @@ flowchart LR
 - 场景分布：`domain/ecommerce_after_sales/scenario_plan.json`
 
 答案生成、业务审核、答案修订和复审均使用微批处理。默认 DeepSeek 每批生成 6 个答案、每批修订 4 个答案，ChatGPT 每批审核或复审 4 个答案；模型必须按 `sample_id` 返回逐项结果。批次失败时系统自动二分重试，最终退化为单条调用。GLM 仍仅处理被确定性抽中的少量样本，格式失败默认重试一次。
+
+候选新颖度过滤默认关闭（`novelty_enabled: false`）。开启后在出题阶段对候选做确定性去重：加载历史训练库并结合本轮已生成候选，用精确 key、结构 key（scenario|intent|rule_ids）和 2/3-gram 余弦相似度判断，被拒候选写入 `novelty_rejections.jsonl`，`report.json` 记录 `novelty_rejected` 与 `novelty_rejection_rate`。由于 novelty 拒绝会消耗出题尝试次数，开启时系统按 `novelty_expected_yield` 放大 `max_generation_attempts`；连续 `novelty_stall_batches` 个批次零新增会提前停止以省调用；若最终仍不足且缺口完全由 novelty 拒绝造成，则在 `novelty_allow_shortfall=true`（默认）时用已生成候选降级继续并在 `report.json` 的 `generation_shortfall` 记录，而非中断整个 run。该功能目前只有离线测试和 mock 抽检验证，未在真实付费 run 上端到端验证，启用前建议先用真实库跑小批次并检查拒绝率。
 
 更多说明见 [架构文档](docs/ARCHITECTURE.md)、[数据契约](docs/DATA_CONTRACT.md) 和 [Agent 交接说明](docs/HANDOFF.md)。
 

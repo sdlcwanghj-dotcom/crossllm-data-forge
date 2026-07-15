@@ -66,3 +66,6 @@ pipeline:
   novelty_structure_cap_recent: 6
   novelty_similarity_reject: 0.97
   novelty_similarity_structure_reject: 0.94
+  novelty_expected_yield: 0.5
+  novelty_allow_shortfall: true
+  novelty_stall_batches: 3

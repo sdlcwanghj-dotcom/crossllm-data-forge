@@ -72,12 +72,20 @@ class DataForgePipeline:
         self.effective_rereview_batch_size = config.pipeline.rereview_batch_size
         self.effective_processing_chunk_size = 0
         self._novelty_index: NoveltyIndex | None = None
+        self._generation_shortfall: dict[str, Any] | None = None
 
     def _configure_run_limits(self, requested_count: int) -> None:
         self.requested_count = requested_count
         estimated_generation_batches = math.ceil(
             requested_count / self.config.pipeline.generation_batch_size
         )
+        if self.config.pipeline.novelty_enabled:
+            # Novelty rejection does not add to the candidate pool but still consumes
+            # a generation attempt, so scale the attempt budget by the expected yield
+            # to avoid exhausting attempts before requested_count is reached.
+            estimated_generation_batches = math.ceil(
+                estimated_generation_batches / self.config.pipeline.novelty_expected_yield
+            )
         self.max_generation_attempts = max(
             self.config.pipeline.max_generation_attempts,
             estimated_generation_batches + 2,
@@ -247,9 +255,13 @@ class DataForgePipeline:
         by_id = {candidate.sample_id: candidate for candidate in existing}
         novelty_index = self._novelty_index_for_candidates(existing)
         attempts = 0
+        stall_batches = 0
+        novelty_rejected_this_run = 0
         options = self.config.pipeline
+        self._generation_shortfall = None
 
         while len(by_id) < requested_count and attempts < self.max_generation_attempts:
+            accepted_before = len(by_id)
             batch_count = min(options.generation_batch_size, requested_count - len(by_id))
             system, user = question_generation_prompt(self.domain, batch_count)
             batch = await self._call_json(
@@ -280,6 +292,7 @@ class DataForgePipeline:
                 if novelty_index is not None:
                     decision = novelty_index.evaluate(candidate)
                     if not decision.accepted:
+                        novelty_rejected_this_run += 1
                         self.store.append(
                             "novelty_rejections.jsonl",
                             {
@@ -304,11 +317,41 @@ class DataForgePipeline:
                     {"sample_id": candidate.sample_id, "candidate": candidate.model_dump()},
                 )
 
+            # Lever B: when novelty can starve the candidate space, stop early after
+            # consecutive batches that add nothing rather than burning paid generation
+            # calls until the (novelty-inflated) attempt budget is exhausted.
+            if novelty_index is not None:
+                if len(by_id) == accepted_before:
+                    stall_batches += 1
+                    if stall_batches >= options.novelty_stall_batches:
+                        break
+                else:
+                    stall_batches = 0
+
         if len(by_id) < requested_count:
-            raise RuntimeError(
-                f"Generated only {len(by_id)}/{requested_count} valid unique candidates after "
-                f"{attempts} attempts. Increase max_generation_attempts or inspect rejections."
+            # Lever C: if the shortfall is fully explained by novelty rejections, the
+            # novel candidate space is saturated. Degrade gracefully with the candidates
+            # already produced instead of raising and dead-locking every resume.
+            novelty_dominant = (
+                novelty_index is not None
+                and novelty_rejected_this_run > 0
+                and (requested_count - len(by_id)) <= novelty_rejected_this_run
             )
+            if by_id and options.novelty_allow_shortfall and novelty_dominant:
+                self._generation_shortfall = {
+                    "reason": "novelty_saturation",
+                    "requested_count": requested_count,
+                    "generated_candidates": len(by_id),
+                    "attempts": attempts,
+                    "novelty_rejected_this_run": novelty_rejected_this_run,
+                    "stalled": stall_batches >= options.novelty_stall_batches,
+                }
+            else:
+                raise RuntimeError(
+                    f"Generated only {len(by_id)}/{requested_count} valid unique candidates "
+                    f"after {attempts} attempts. Increase max_generation_attempts or inspect "
+                    f"rejections."
+                )
         return list(by_id.values())[:requested_count]
 
     async def _process_candidate(self, candidate: CandidateQuestion) -> None:
@@ -938,6 +981,7 @@ class DataForgePipeline:
             "manual_review": len(manual),
             "novelty_rejected": len(novelty_rejections),
             "novelty_rejection_by_reason": dict(novelty_counts),
+            "generation_shortfall": self._generation_shortfall,
             "preference_pairs": len(preferences),
             "acceptance_rate": round(len(accepted) / len(candidates), 4) if candidates else 0,
             "novelty_rejection_rate": (

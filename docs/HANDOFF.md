@@ -9,7 +9,7 @@ CrossLLM Data Forge 是一个多模型合成训练数据生产和质量控制项
 ## 项目位置
 
 ```text
-D:\OPD_7B-1.5B\crossllm-data-forge
+D:\crossllm-data-forge
 ```
 
 完整历史操作、失败实验、根因和回滚记录见 `docs/CHANGELOG.md`。遇到不确定情况先查该文件，不要重复已经证伪的实验。
@@ -63,7 +63,21 @@ pipeline:
   glm_audit_rate: 0.02
   glm_format_retries: 1
   require_glm: false
+  novelty_enabled: false
+  novelty_library_path: data/library/production-final-4runs-20260715/accepted.jsonl
+  novelty_recent_window: 500
+  novelty_structure_cap_per_run: 2
+  novelty_structure_cap_recent: 6
+  novelty_similarity_reject: 0.97
+  novelty_similarity_structure_reject: 0.94
+  novelty_expected_yield: 0.5
+  novelty_allow_shortfall: true
+  novelty_stall_batches: 3
 ```
+
+候选新颖度过滤（`feature/crossllm-novelty-filter` 分支引入）默认关闭。开启后在出题阶段对候选做确定性去重：精确 key、结构 key（scenario|intent|rule_ids）和 2/3-gram 余弦相似度，拒绝原因为 `exact_duplicate`、`structure_cap_per_run`、`structure_cap_recent`、`similarity_reject` 或 `similarity_structure_reject`，被拒候选写入 `novelty_rejections.jsonl`。该功能目前只有离线测试和 mock smoke 验证，尚未在真实付费 run 上端到端验证，因此保持 `novelty_enabled: false`。启用前建议先用真实库跑一个小批次并检查 `novelty_rejection_rate` 是否过高。
+
+novelty 拒绝不增加候选，但仍消耗一次生成尝试，因此开启 novelty 时需要更大的尝试预算，否则真实规模的 run 会耗光 attempts 抛错、且 resume 会反复撞同一堵墙形成死锁。为此有三个配套参数：`novelty_expected_yield`（按预期产出率放大 `max_generation_attempts`）、`novelty_stall_batches`（连续这么多批 0 新增就早停，避免在已饱和的新颖空间里空烧付费调用）、`novelty_allow_shortfall`（短缺完全由 novelty 拒绝解释时降级：用已生成候选继续，并在 `report.json` 写入 `generation_shortfall`，而不是抛错；非 novelty 主因的短缺仍会硬失败）。设 `novelty_allow_shortfall=false` 可恢复旧的硬失败行为。
 
 `.env` 是否已配置完成取决于当前机器的本地状态，不应从仓库文档直接推断。不要输出、记录或改写其中的密钥；环境变量只应通过 `check-env` 检查是否存在。
 
@@ -209,7 +223,7 @@ technical_errors: 21
 先执行只读/离线检查：
 
 ```powershell
-cd D:\OPD_7B-1.5B\crossllm-data-forge
+cd D:\crossllm-data-forge
 .\.venv\Scripts\python.exe -m ruff check src tests
 .\.venv\Scripts\python.exe -m pytest -q --basetemp .test-tmp-handoff
 ```
@@ -263,6 +277,7 @@ GLM 至少自然命中一次并返回符合 pass|awkward|invalid 的结果
 - `accepted.jsonl`: canonical accepted 样本。
 - `manual_review.jsonl`: 业务或技术失败样本。
 - `batch_warnings.jsonl`: 批量响应出现遗漏、重复或未知 `sample_id` 时的诊断记录。
+- `novelty_rejections.jsonl`: 启用新颖度过滤时被去重/相似度拒绝的候选及匹配来源（仅 `novelty_enabled=true` 时生成）。
 - `audit_warnings.jsonl`: 非强制 GLM 最终失败。
 - `preference_pairs.jsonl`: 修订前后的 chosen/rejected 对。
 - `sft_train.jsonl`: SFT messages 导出。
