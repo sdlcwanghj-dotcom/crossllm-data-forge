@@ -41,6 +41,13 @@ class PipelineOptions(BaseModel):
     glm_format_retries: int = Field(default=1, ge=0, le=3)
     require_glm: bool = False
     random_seed: int = 20260714
+    novelty_enabled: bool = False
+    novelty_library_path: str | None = None
+    novelty_recent_window: int = Field(default=500, ge=1, le=100000)
+    novelty_structure_cap_per_run: int = Field(default=2, ge=1, le=1000)
+    novelty_structure_cap_recent: int = Field(default=6, ge=1, le=1000)
+    novelty_similarity_reject: float = Field(default=0.97, ge=0, le=1)
+    novelty_similarity_structure_reject: float = Field(default=0.94, ge=0, le=1)
 
 
 class AppConfig(BaseModel):

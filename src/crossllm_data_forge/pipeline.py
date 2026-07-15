@@ -14,6 +14,7 @@ from .clients import LLMClient
 from .config import AppConfig
 from .domain import DomainPack
 from .json_tools import extract_json_candidates
+from .novelty import NoveltyIndex
 from .prompts import (
     answer_batch_prompt,
     answer_prompt,
@@ -70,6 +71,7 @@ class DataForgePipeline:
         self.effective_review_batch_size = config.pipeline.review_batch_size
         self.effective_rereview_batch_size = config.pipeline.rereview_batch_size
         self.effective_processing_chunk_size = 0
+        self._novelty_index: NoveltyIndex | None = None
 
     def _configure_run_limits(self, requested_count: int) -> None:
         self.requested_count = requested_count
@@ -201,12 +203,49 @@ class DataForgePipeline:
             return value
         raise RuntimeError("unreachable_call_json_state")
 
+    def _resolve_optional_path(self, value: str) -> Path:
+        candidate = Path(value)
+        if candidate.is_absolute():
+            return candidate
+        root_relative = self.root / candidate
+        if root_relative.exists():
+            return root_relative
+        return candidate
+
+    def _novelty_index_for_candidates(
+        self, existing: list[CandidateQuestion]
+    ) -> NoveltyIndex | None:
+        if not self.config.pipeline.novelty_enabled:
+            return None
+        if self._novelty_index is not None:
+            return self._novelty_index
+        index = NoveltyIndex(
+            structure_cap_per_run=self.config.pipeline.novelty_structure_cap_per_run,
+            structure_cap_recent=self.config.pipeline.novelty_structure_cap_recent,
+            similarity_reject=self.config.pipeline.novelty_similarity_reject,
+            similarity_structure_reject=(
+                self.config.pipeline.novelty_similarity_structure_reject
+            ),
+        )
+        if self.config.pipeline.novelty_library_path:
+            library_path = self._resolve_optional_path(
+                self.config.pipeline.novelty_library_path
+            )
+            index.load_library(
+                library_path, recent_window=self.config.pipeline.novelty_recent_window
+            )
+        if existing:
+            index.seed_current_run(existing, self.store.run_id)
+        self._novelty_index = index
+        return self._novelty_index
+
     async def generate_candidates(self, requested_count: int) -> list[CandidateQuestion]:
         existing = [
             CandidateQuestion.model_validate(record["candidate"])
             for record in self.store.read_jsonl("candidates.jsonl")
         ]
         by_id = {candidate.sample_id: candidate for candidate in existing}
+        novelty_index = self._novelty_index_for_candidates(existing)
         attempts = 0
         options = self.config.pipeline
 
@@ -238,7 +277,28 @@ class DataForgePipeline:
                     continue
                 if candidate.sample_id in by_id:
                     continue
+                if novelty_index is not None:
+                    decision = novelty_index.evaluate(candidate)
+                    if not decision.accepted:
+                        self.store.append(
+                            "novelty_rejections.jsonl",
+                            {
+                                "sample_id": candidate.sample_id,
+                                "reason": decision.reason,
+                                "top_similarity": round(decision.top_similarity, 4),
+                                "matched_sample_id": decision.matched_sample_id,
+                                "matched_source_run_id": decision.matched_source_run_id,
+                                "matched_scenario": decision.matched_scenario,
+                                "matched_user_input": decision.matched_user_input,
+                                "exact_key": decision.exact_key,
+                                "structure_key": decision.structure_key,
+                                "candidate": candidate.model_dump(),
+                            },
+                        )
+                        continue
                 by_id[candidate.sample_id] = candidate
+                if novelty_index is not None:
+                    novelty_index.add_candidate(candidate, self.store.run_id)
                 self.store.append(
                     "candidates.jsonl",
                     {"sample_id": candidate.sample_id, "candidate": candidate.model_dump()},
@@ -824,9 +884,11 @@ class DataForgePipeline:
         candidates = self.store.read_jsonl("candidates.jsonl")
         accepted = self.store.read_jsonl("accepted.jsonl")
         manual = self.store.read_jsonl("manual_review.jsonl")
+        novelty_rejections = self.store.read_jsonl("novelty_rejections.jsonl")
         preferences = self.store.read_jsonl("preference_pairs.jsonl")
         traces = self.store.read_jsonl("trace.jsonl")
         stage_counts = Counter(item.get("stage", "unknown") for item in manual)
+        novelty_counts = Counter(item.get("reason", "unknown") for item in novelty_rejections)
         provider_calls = Counter(item.get("provider", "unknown") for item in traces)
         operation_calls = Counter(item.get("operation") or "unknown" for item in traces)
         batch_calls = sum(bool(item.get("sample_ids")) for item in traces)
@@ -874,8 +936,15 @@ class DataForgePipeline:
             "generated_candidates": len(candidates),
             "accepted": len(accepted),
             "manual_review": len(manual),
+            "novelty_rejected": len(novelty_rejections),
+            "novelty_rejection_by_reason": dict(novelty_counts),
             "preference_pairs": len(preferences),
             "acceptance_rate": round(len(accepted) / len(candidates), 4) if candidates else 0,
+            "novelty_rejection_rate": (
+                round(len(novelty_rejections) / (len(candidates) + len(novelty_rejections)), 4)
+                if (len(candidates) + len(novelty_rejections))
+                else 0
+            ),
             "manual_review_by_stage": dict(stage_counts),
             "provider_calls": dict(provider_calls),
             "operation_calls": dict(operation_calls),

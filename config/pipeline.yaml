@@ -59,3 +59,10 @@ pipeline:
   glm_format_retries: 1
   require_glm: false
   random_seed: 20260714
+  novelty_enabled: false
+  novelty_library_path: data/library/production-final-4runs-20260715/accepted.jsonl
+  novelty_recent_window: 500
+  novelty_structure_cap_per_run: 2
+  novelty_structure_cap_recent: 6
+  novelty_similarity_reject: 0.97
+  novelty_similarity_structure_reject: 0.94
