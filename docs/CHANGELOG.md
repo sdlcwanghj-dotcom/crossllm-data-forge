@@ -32,6 +32,13 @@
 - Kept the in-session rejection counter counting every rejection event (renamed `novelty_rejection_events`) so the stall (lever B) and shortfall-dominance (lever C) decisions still see the true novelty pressure; only the persisted log and the metrics derived from it are deduplicated. The `generation_shortfall` object now reports `novelty_rejection_events` instead of the former `novelty_rejected_this_run`.
 - Added a regression test that runs a novelty-saturated run to a shortfall, then resumes the same run-id and asserts the on-disk rejection line count and `novelty_rejected` metric stay at 1. Offline verification now passes 31 tests and Ruff checks.
 
+### Novelty similarity micro-optimization and dead-code cleanup (branch: feature/crossllm-novelty-filter)
+
+- `cosine_similarity` in `src/crossllm_data_forge/novelty.py` recomputed the candidate (left) vector norm on every record comparison inside `NoveltyIndex.evaluate`, even though that vector is fixed across the whole record loop. Library records already carried a precomputed `vector_norm`; the candidate side did not, an asymmetry that also wasted CPU proportional to `records × candidates`.
+- Added a symmetric optional `left_norm` parameter to `cosine_similarity` (matching the existing `right_norm`) and precompute the candidate norm once per `evaluate` call, reusing it across the record loop. This is a pure performance/consistency change with no effect on similarity values or rejection decisions; it only matters at very large `novelty_recent_window` and run sizes but removes the norm asymmetry now.
+- Removed the unused `NoveltyIndex.disabled()` classmethod (dead code — the pipeline handles the disabled case with its own `None` branch).
+- Added a regression test asserting the precomputed-norm path returns the same similarity as the recomputed path. Offline verification now passes 32 tests and Ruff checks.
+
 ### 100-sample production validation and stabilization
 
 - Ran `production-final-100-20260715-01` to test whether the 30-sample stable configuration scaled to a 100-sample local production run.

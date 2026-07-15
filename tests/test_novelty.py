@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from collections import deque
 from pathlib import Path
@@ -8,7 +9,11 @@ import pytest
 from crossllm_data_forge.clients import GenerationResult, LLMClient
 from crossllm_data_forge.config import load_config
 from crossllm_data_forge.domain import DomainPack
-from crossllm_data_forge.novelty import NoveltyIndex
+from crossllm_data_forge.novelty import (
+    NoveltyIndex,
+    cosine_similarity,
+    vectorize_text,
+)
 from crossllm_data_forge.pipeline import DataForgePipeline
 from crossllm_data_forge.schemas import CandidateQuestion
 
@@ -458,3 +463,18 @@ async def test_novelty_rejections_are_not_double_logged_on_resume(tmp_path: Path
     report_two = await second.run(3)
     assert report_two["novelty_rejected"] == 1
     assert len(_read_lines(rejections_path)) == 1
+
+
+def test_cosine_similarity_precomputed_norm_matches_recomputed() -> None:
+    """#3: passing a precomputed left/right norm yields the same value as recomputing."""
+    left = vectorize_text("I received the shoes yesterday and want to return them")
+    right = vectorize_text("I got the shoes yesterday and want to return them")
+
+    left_norm = math.sqrt(sum(value * value for value in left.values()))
+    right_norm = math.sqrt(sum(value * value for value in right.values()))
+
+    baseline = cosine_similarity(left, right)
+    with_norms = cosine_similarity(left, right, right_norm, left_norm)
+
+    assert with_norms == pytest.approx(baseline)
+    assert baseline > 0

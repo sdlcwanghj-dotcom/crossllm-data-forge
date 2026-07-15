@@ -75,10 +75,16 @@ def vectorize_text(value: str) -> GramVector:
     return grams
 
 
-def cosine_similarity(left: GramVector, right: GramVector, right_norm: float | None = None) -> float:
+def cosine_similarity(
+    left: GramVector,
+    right: GramVector,
+    right_norm: float | None = None,
+    left_norm: float | None = None,
+) -> float:
     if not left or not right:
         return 0.0
-    left_norm = math.sqrt(sum(value * value for value in left.values()))
+    if left_norm is None:
+        left_norm = math.sqrt(sum(value * value for value in left.values()))
     if left_norm == 0:
         return 0.0
     if right_norm is None:
@@ -107,10 +113,6 @@ class NoveltyIndex:
         self.exact_keys: set[str] = set()
         self.current_run_structure_counts: Counter[str] = Counter()
         self.historical_structure_counts: Counter[str] = Counter()
-
-    @classmethod
-    def disabled(cls) -> NoveltyIndex | None:
-        return None
 
     def load_library(self, path: Path, recent_window: int) -> None:
         if not path.exists():
@@ -173,10 +175,15 @@ class NoveltyIndex:
             )
 
         vector = vectorize_text(candidate_vector_text(candidate))
+        # The candidate vector is fixed across the whole record loop, so compute its
+        # norm once and reuse it (records already carry a precomputed vector_norm).
+        vector_norm = math.sqrt(sum(value * value for value in vector.values()))
         best_match: NoveltyRecord | None = None
         best_similarity = 0.0
         for record in self.records:
-            similarity = cosine_similarity(vector, record.vector, record.vector_norm)
+            similarity = cosine_similarity(
+                vector, record.vector, record.vector_norm, vector_norm
+            )
             if similarity > best_similarity:
                 best_similarity = similarity
                 best_match = record
