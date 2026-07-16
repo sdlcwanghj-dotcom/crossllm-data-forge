@@ -63,6 +63,13 @@ pipeline:
   novelty_enabled: false
   novelty_library_path: data/library/production-final-4runs-20260715/accepted.jsonl
   novelty_recent_window: 500
+  novelty_structure_policy: warn
+  novelty_structure_run_warn_ratio: 0.15
+  novelty_structure_run_critical_ratio: 0.25
+  novelty_structure_recent_warn_ratio: 0.15
+  novelty_structure_recent_critical_ratio: 0.20
+  novelty_structure_min_observations: 20
+  # Deprecated: used only when novelty_structure_policy is legacy_reject.
   novelty_structure_cap_per_run: 2
   novelty_structure_cap_recent: 6
   novelty_similarity_reject: 0.97

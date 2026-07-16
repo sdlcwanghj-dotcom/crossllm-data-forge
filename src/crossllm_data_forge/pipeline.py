@@ -240,6 +240,22 @@ class DataForgePipeline:
             similarity_structure_reject=(
                 self.config.pipeline.novelty_similarity_structure_reject
             ),
+            structure_policy=self.config.pipeline.novelty_structure_policy,
+            structure_run_warn_ratio=(
+                self.config.pipeline.novelty_structure_run_warn_ratio
+            ),
+            structure_run_critical_ratio=(
+                self.config.pipeline.novelty_structure_run_critical_ratio
+            ),
+            structure_recent_warn_ratio=(
+                self.config.pipeline.novelty_structure_recent_warn_ratio
+            ),
+            structure_recent_critical_ratio=(
+                self.config.pipeline.novelty_structure_recent_critical_ratio
+            ),
+            structure_min_observations=(
+                self.config.pipeline.novelty_structure_min_observations
+            ),
         )
         if self.config.pipeline.novelty_library_path:
             library_path = self._resolve_optional_path(
@@ -267,6 +283,11 @@ class DataForgePipeline:
             record["sample_id"]
             for record in self.store.read_jsonl("novelty_rejections.jsonl")
             if record.get("sample_id")
+        }
+        logged_novelty_warnings = {
+            (record.get("sample_id"), record.get("warning_code"))
+            for record in self.store.read_jsonl("novelty_warnings.jsonl")
+            if record.get("sample_id") and record.get("warning_code")
         }
         attempts = 0
         stall_batches = 0
@@ -304,7 +325,7 @@ class DataForgePipeline:
                 if candidate.sample_id in by_id:
                     continue
                 if novelty_index is not None:
-                    decision = novelty_index.evaluate(candidate)
+                    decision = novelty_index.evaluate(candidate, self.store.run_id)
                     if not decision.accepted:
                         # Count every rejection event so the stall/shortfall levers see
                         # the true novelty pressure this session, but persist each
@@ -328,6 +349,23 @@ class DataForgePipeline:
                                 },
                             )
                         continue
+                    for warning in decision.warnings:
+                        warning_key = (warning.sample_id, warning.warning_code)
+                        if warning_key in logged_novelty_warnings:
+                            continue
+                        logged_novelty_warnings.add(warning_key)
+                        warning_record = {
+                            "warning_code": warning.warning_code,
+                            "severity": warning.severity,
+                            "structure_key": warning.structure_key,
+                            "count": warning.count,
+                            "total": warning.total,
+                            "ratio": warning.ratio,
+                            "threshold": warning.threshold,
+                            "sample_id": warning.sample_id,
+                            "source_run_id": warning.source_run_id,
+                        }
+                        self.store.append("novelty_warnings.jsonl", warning_record)
                 by_id[candidate.sample_id] = candidate
                 if novelty_index is not None:
                     novelty_index.add_candidate(candidate, self.store.run_id)
@@ -983,10 +1021,20 @@ class DataForgePipeline:
         accepted = self.store.read_jsonl("accepted.jsonl")
         manual = self.store.read_jsonl("manual_review.jsonl")
         novelty_rejections = self.store.read_jsonl("novelty_rejections.jsonl")
+        novelty_warnings = self.store.read_jsonl("novelty_warnings.jsonl")
         preferences = self.store.read_jsonl("preference_pairs.jsonl")
         traces = self.store.read_jsonl("trace.jsonl")
         stage_counts = Counter(item.get("stage", "unknown") for item in manual)
         novelty_counts = Counter(item.get("reason", "unknown") for item in novelty_rejections)
+        novelty_warning_severities = Counter(
+            item.get("severity", "unknown") for item in novelty_warnings
+        )
+        novelty_warning_codes = Counter(
+            item.get("warning_code", "unknown") for item in novelty_warnings
+        )
+        novelty_warning_structures = Counter(
+            item.get("structure_key", "unknown") for item in novelty_warnings
+        )
         provider_calls = Counter(item.get("provider", "unknown") for item in traces)
         operation_calls = Counter(item.get("operation") or "unknown" for item in traces)
         batch_calls = sum(bool(item.get("sample_ids")) for item in traces)
@@ -1036,6 +1084,13 @@ class DataForgePipeline:
             "manual_review": len(manual),
             "novelty_rejected": len(novelty_rejections),
             "novelty_rejection_by_reason": dict(novelty_counts),
+            "novelty_warning_count": len(novelty_warnings),
+            "novelty_warning_by_severity": dict(novelty_warning_severities),
+            "novelty_warning_by_code": dict(novelty_warning_codes),
+            "novelty_warning_top_structures": [
+                {"structure_key": key, "count": count}
+                for key, count in novelty_warning_structures.most_common(10)
+            ],
             "generation_shortfall": self._generation_shortfall,
             "preference_pairs": len(preferences),
             "acceptance_rate": round(len(accepted) / len(candidates), 4) if candidates else 0,

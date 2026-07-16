@@ -90,7 +90,29 @@ These are model-derived preferences, not human gold labels. Keep that provenance
 }
 ```
 
-`reason` is one of `exact_duplicate`, `structure_cap_per_run`, `structure_cap_recent`, `similarity_reject` or `similarity_structure_reject`. These are deterministic dedupe rejections, not business-quality failures, and are kept separate from `manual_review.jsonl` and `generation_rejections.jsonl`.
+In the default `novelty_structure_policy: warn` mode, `reason` is one of `exact_duplicate`, `similarity_reject` or `similarity_structure_reject`. The deprecated `structure_cap_per_run` and `structure_cap_recent` reasons can appear only in `legacy_reject` rollback mode. These are deterministic dedupe rejections, not business-quality failures, and are kept separate from `manual_review.jsonl` and `generation_rejections.jsonl`.
+
+## Novelty structure warning
+
+`novelty_warnings.jsonl` records structure-distribution pressure without changing the candidate's novelty acceptance decision:
+
+```json
+{
+  "warning_code": "structure_recent_ratio",
+  "severity": "critical",
+  "structure_key": "scenario|intent|sorted-rule-ids",
+  "count": 8,
+  "total": 30,
+  "ratio": 0.26666666666666666,
+  "threshold": 0.20,
+  "sample_id": "...",
+  "source_run_id": "current-run-id"
+}
+```
+
+`warning_code` is `structure_run_ratio` or `structure_recent_ratio`; `severity` is `warning` or `critical`. Run ratios use the projected candidate count `(run_structure_count + 1) / (run_accepted_total + 1)`. Recent ratios combine the actually loaded history with the current run: `(history_structure_count + run_structure_count + 1) / (history_total + run_accepted_total + 1)`, and are evaluated only after `novelty_structure_min_observations`. Warning rows are append-only and idempotent by `sample_id + warning_code`. They are never written to `generation_rejections.jsonl` or `manual_review.jsonl`.
+
+`report.json` summarizes these rows in `novelty_warning_count`, `novelty_warning_by_severity`, `novelty_warning_by_code` and `novelty_warning_top_structures`.
 
 ## Train/evaluation split
 

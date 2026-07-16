@@ -14,6 +14,19 @@ GramVector = Counter[str]
 
 
 @dataclass(slots=True)
+class NoveltyWarning:
+    warning_code: str
+    severity: str
+    structure_key: str
+    count: int
+    total: int
+    ratio: float
+    threshold: float
+    sample_id: str
+    source_run_id: str
+
+
+@dataclass(slots=True)
 class NoveltyDecision:
     accepted: bool
     reason: str | None = None
@@ -24,6 +37,7 @@ class NoveltyDecision:
     matched_user_input: str | None = None
     exact_key: str | None = None
     structure_key: str | None = None
+    warnings: tuple[NoveltyWarning, ...] = ()
 
 
 @dataclass(slots=True)
@@ -104,15 +118,29 @@ class NoveltyIndex:
         structure_cap_recent: int,
         similarity_reject: float,
         similarity_structure_reject: float,
+        structure_policy: str = "warn",
+        structure_run_warn_ratio: float = 0.15,
+        structure_run_critical_ratio: float = 0.25,
+        structure_recent_warn_ratio: float = 0.15,
+        structure_recent_critical_ratio: float = 0.20,
+        structure_min_observations: int = 20,
     ) -> None:
         self.structure_cap_per_run = structure_cap_per_run
         self.structure_cap_recent = structure_cap_recent
         self.similarity_reject = similarity_reject
         self.similarity_structure_reject = similarity_structure_reject
+        self.structure_policy = structure_policy
+        self.structure_run_warn_ratio = structure_run_warn_ratio
+        self.structure_run_critical_ratio = structure_run_critical_ratio
+        self.structure_recent_warn_ratio = structure_recent_warn_ratio
+        self.structure_recent_critical_ratio = structure_recent_critical_ratio
+        self.structure_min_observations = structure_min_observations
         self.records: list[NoveltyRecord] = []
         self.exact_keys: set[str] = set()
         self.current_run_structure_counts: Counter[str] = Counter()
         self.historical_structure_counts: Counter[str] = Counter()
+        self.current_run_total = 0
+        self.historical_total = 0
 
     def load_library(self, path: Path, recent_window: int) -> None:
         if not path.exists():
@@ -134,7 +162,7 @@ class NoveltyIndex:
         for candidate in candidates:
             self._add_record(candidate, source_run_id=run_id, source_type="current_run")
 
-    def evaluate(self, candidate: CandidateQuestion) -> NoveltyDecision:
+    def evaluate(self, candidate: CandidateQuestion, source_run_id: str = "current_run") -> NoveltyDecision:
         exact_key = candidate_exact_key(candidate)
         structure_key = candidate_structure_key(candidate)
         if exact_key in self.exact_keys:
@@ -149,31 +177,6 @@ class NoveltyIndex:
                 exact_key=exact_key,
                 structure_key=structure_key,
             )
-        if self.current_run_structure_counts[structure_key] >= self.structure_cap_per_run:
-            matched = self._first_record(structure_key=structure_key, source_type="current_run")
-            return NoveltyDecision(
-                accepted=False,
-                reason="structure_cap_per_run",
-                matched_sample_id=matched.sample_id if matched else None,
-                matched_source_run_id=matched.source_run_id if matched else None,
-                matched_scenario=matched.scenario if matched else None,
-                matched_user_input=matched.user_input if matched else None,
-                exact_key=exact_key,
-                structure_key=structure_key,
-            )
-        if self.historical_structure_counts[structure_key] >= self.structure_cap_recent:
-            matched = self._first_record(structure_key=structure_key, source_type="library")
-            return NoveltyDecision(
-                accepted=False,
-                reason="structure_cap_recent",
-                matched_sample_id=matched.sample_id if matched else None,
-                matched_source_run_id=matched.source_run_id if matched else None,
-                matched_scenario=matched.scenario if matched else None,
-                matched_user_input=matched.user_input if matched else None,
-                exact_key=exact_key,
-                structure_key=structure_key,
-            )
-
         vector = vectorize_text(candidate_vector_text(candidate))
         # The candidate vector is fixed across the whole record loop, so compute its
         # norm once and reuse it (records already carry a precomputed vector_norm).
@@ -216,6 +219,43 @@ class NoveltyIndex:
                 exact_key=exact_key,
                 structure_key=structure_key,
             )
+
+        if (
+            self.structure_policy == "legacy_reject"
+            and self.current_run_structure_counts[structure_key] >= self.structure_cap_per_run
+        ):
+            matched = self._first_record(structure_key=structure_key, source_type="current_run")
+            return NoveltyDecision(
+                accepted=False,
+                reason="structure_cap_per_run",
+                matched_sample_id=matched.sample_id if matched else None,
+                matched_source_run_id=matched.source_run_id if matched else None,
+                matched_scenario=matched.scenario if matched else None,
+                matched_user_input=matched.user_input if matched else None,
+                exact_key=exact_key,
+                structure_key=structure_key,
+            )
+        if (
+            self.structure_policy == "legacy_reject"
+            and self.historical_structure_counts[structure_key] >= self.structure_cap_recent
+        ):
+            matched = self._first_record(structure_key=structure_key, source_type="library")
+            return NoveltyDecision(
+                accepted=False,
+                reason="structure_cap_recent",
+                matched_sample_id=matched.sample_id if matched else None,
+                matched_source_run_id=matched.source_run_id if matched else None,
+                matched_scenario=matched.scenario if matched else None,
+                matched_user_input=matched.user_input if matched else None,
+                exact_key=exact_key,
+                structure_key=structure_key,
+            )
+
+        warnings = (
+            self._structure_warnings(candidate, structure_key, source_run_id)
+            if self.structure_policy == "warn"
+            else ()
+        )
         return NoveltyDecision(
             accepted=True,
             top_similarity=best_similarity,
@@ -225,7 +265,70 @@ class NoveltyIndex:
             matched_user_input=best_match.user_input if best_match else None,
             exact_key=exact_key,
             structure_key=structure_key,
+            warnings=warnings,
         )
+
+    def _structure_warnings(
+        self, candidate: CandidateQuestion, structure_key: str, source_run_id: str
+    ) -> tuple[NoveltyWarning, ...]:
+        warnings: list[NoveltyWarning] = []
+        run_count = self.current_run_structure_counts[structure_key] + 1
+        run_total = self.current_run_total + 1
+        run_ratio = run_count / run_total
+        run_severity, run_threshold = self._severity_and_threshold(
+            run_ratio,
+            self.structure_run_warn_ratio,
+            self.structure_run_critical_ratio,
+        )
+        if run_severity:
+            warnings.append(
+                NoveltyWarning(
+                    warning_code="structure_run_ratio",
+                    severity=run_severity,
+                    structure_key=structure_key,
+                    count=run_count,
+                    total=run_total,
+                    ratio=run_ratio,
+                    threshold=run_threshold,
+                    sample_id=candidate.sample_id,
+                    source_run_id=source_run_id,
+                )
+            )
+
+        recent_count = self.historical_structure_counts[structure_key] + run_count
+        recent_total = self.historical_total + run_total
+        if recent_total >= self.structure_min_observations:
+            recent_ratio = recent_count / recent_total
+            recent_severity, recent_threshold = self._severity_and_threshold(
+                recent_ratio,
+                self.structure_recent_warn_ratio,
+                self.structure_recent_critical_ratio,
+            )
+            if recent_severity:
+                warnings.append(
+                    NoveltyWarning(
+                        warning_code="structure_recent_ratio",
+                        severity=recent_severity,
+                        structure_key=structure_key,
+                        count=recent_count,
+                        total=recent_total,
+                        ratio=recent_ratio,
+                        threshold=recent_threshold,
+                        sample_id=candidate.sample_id,
+                        source_run_id=source_run_id,
+                    )
+                )
+        return tuple(warnings)
+
+    @staticmethod
+    def _severity_and_threshold(
+        ratio: float, warn_threshold: float, critical_threshold: float
+    ) -> tuple[str | None, float]:
+        if ratio > critical_threshold:
+            return "critical", critical_threshold
+        if ratio > warn_threshold:
+            return "warning", warn_threshold
+        return None, warn_threshold
 
     def add_candidate(self, candidate: CandidateQuestion, run_id: str) -> None:
         self._add_record(candidate, source_run_id=run_id, source_type="current_run")
@@ -256,8 +359,10 @@ class NoveltyIndex:
         self.exact_keys.add(exact_key)
         if source_type == "library":
             self.historical_structure_counts[structure_key] += 1
+            self.historical_total += 1
         else:
             self.current_run_structure_counts[structure_key] += 1
+            self.current_run_total += 1
 
     def _first_record(
         self,

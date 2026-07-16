@@ -11,6 +11,7 @@ from crossllm_data_forge.config import load_config
 from crossllm_data_forge.domain import DomainPack
 from crossllm_data_forge.novelty import (
     NoveltyIndex,
+    candidate_structure_key,
     cosine_similarity,
     vectorize_text,
 )
@@ -125,12 +126,13 @@ def test_novelty_index_rejects_high_similarity_candidate() -> None:
     assert decision.top_similarity >= 0.8
 
 
-def test_novelty_index_rejects_same_run_structure_over_cap() -> None:
+def test_novelty_index_legacy_policy_rejects_same_run_structure_over_cap() -> None:
     index = NoveltyIndex(
         structure_cap_per_run=2,
         structure_cap_recent=10,
         similarity_reject=0.999,
         similarity_structure_reject=0.999,
+        structure_policy="legacy_reject",
     )
     existing = [
         make_candidate("Return request one"),
@@ -142,6 +144,86 @@ def test_novelty_index_rejects_same_run_structure_over_cap() -> None:
 
     assert not decision.accepted
     assert decision.reason == "structure_cap_per_run"
+
+
+def test_novelty_index_warns_on_projected_run_structure_ratio() -> None:
+    index = NoveltyIndex(
+        structure_cap_per_run=1,
+        structure_cap_recent=6,
+        similarity_reject=1.0,
+        similarity_structure_reject=1.0,
+        structure_run_warn_ratio=0.15,
+        structure_run_critical_ratio=0.25,
+        structure_min_observations=100,
+    )
+    target = make_candidate("A distinct target return request")
+    existing = [make_candidate("An earlier target return request")]
+    for number in range(8):
+        candidate = make_candidate(f"Unrelated request number {number}")
+        candidate.scenario = f"scenario-{number}"
+        existing.append(candidate)
+    index.seed_current_run(existing, "run-1")
+
+    decision = index.evaluate(target, "run-1")
+
+    assert decision.accepted
+    assert decision.reason is None
+    assert len(decision.warnings) == 1
+    warning = decision.warnings[0]
+    assert warning.warning_code == "structure_run_ratio"
+    assert warning.severity == "warning"
+    assert warning.structure_key == candidate_structure_key(target)
+    assert warning.count == 2
+    assert warning.total == 10
+    assert warning.ratio == pytest.approx(0.2)
+    assert warning.threshold == 0.15
+    assert warning.sample_id == target.sample_id
+    assert warning.source_run_id == "run-1"
+
+
+def test_novelty_index_uses_loaded_history_total_for_recent_ratio(tmp_path: Path) -> None:
+    library_path = tmp_path / "accepted.jsonl"
+    records = []
+    for number in range(19):
+        candidate = make_candidate(f"Historical request number {number}")
+        if number >= 4:
+            candidate.scenario = f"history-scenario-{number}"
+        records.append(
+            {
+                "sample_id": candidate.sample_id,
+                "candidate": candidate.model_dump(),
+                "source_run_id": "history-run",
+            }
+        )
+    library_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    index = NoveltyIndex(
+        structure_cap_per_run=2,
+        structure_cap_recent=2,
+        similarity_reject=1.0,
+        similarity_structure_reject=1.0,
+        structure_run_warn_ratio=1.0,
+        structure_run_critical_ratio=1.0,
+        structure_recent_warn_ratio=0.15,
+        structure_recent_critical_ratio=0.20,
+        structure_min_observations=20,
+    )
+    index.load_library(library_path, recent_window=500)
+    target = make_candidate("A new target request outside the history")
+
+    decision = index.evaluate(target, "run-1")
+
+    assert decision.accepted
+    assert index.historical_total == 19
+    assert len(decision.warnings) == 1
+    warning = decision.warnings[0]
+    assert warning.warning_code == "structure_recent_ratio"
+    assert warning.severity == "critical"
+    assert warning.count == 5
+    assert warning.total == 20
+    assert warning.ratio == pytest.approx(0.25)
+    assert warning.threshold == 0.20
 
 
 @pytest.mark.asyncio
@@ -368,6 +450,66 @@ def _novelty_clients() -> dict:
         "business_reviewer": BatchReviewClient([_PASS_REVIEW], "chatgpt"),
         "naturalness_auditor": FakeClient([], "glm"),
     }
+
+
+@pytest.mark.asyncio
+async def test_pipeline_persists_and_summarizes_warnings_idempotently(
+    tmp_path: Path,
+) -> None:
+    library_path = _write_mock_library(tmp_path)
+
+    def build_config():
+        config = load_config(ROOT)
+        config.pipeline.glm_audit_rate = 0
+        config.pipeline.novelty_enabled = True
+        config.pipeline.novelty_library_path = library_path
+        config.pipeline.novelty_recent_window = 500
+        config.pipeline.novelty_structure_policy = "warn"
+        config.pipeline.novelty_structure_run_warn_ratio = 0.1
+        config.pipeline.novelty_structure_run_critical_ratio = 0.2
+        config.pipeline.novelty_structure_recent_warn_ratio = 0.1
+        config.pipeline.novelty_structure_recent_critical_ratio = 0.2
+        config.pipeline.novelty_structure_min_observations = 1
+        return config
+
+    domain = DomainPack.load(ROOT, build_config().domain)
+    warnings_path = (
+        tmp_path / "data" / "runs" / "novelty-warning" / "novelty_warnings.jsonl"
+    )
+    first = DataForgePipeline(
+        tmp_path, build_config(), domain, _novelty_clients(), "novelty-warning"
+    )
+
+    report_one = await first.run(1)
+
+    assert report_one["accepted"] == 1
+    assert report_one["novelty_rejected"] == 0
+    assert report_one["novelty_warning_count"] == 2
+    assert report_one["novelty_warning_by_severity"] == {"critical": 2}
+    assert report_one["novelty_warning_by_code"] == {
+        "structure_run_ratio": 1,
+        "structure_recent_ratio": 1,
+    }
+    assert report_one["novelty_warning_top_structures"][0]["count"] == 2
+    warning_records = [json.loads(line) for line in _read_lines(warnings_path)]
+    assert {
+        (record["sample_id"], record["warning_code"]) for record in warning_records
+    } == {
+        (warning_records[0]["sample_id"], "structure_run_ratio"),
+        (warning_records[0]["sample_id"], "structure_recent_ratio"),
+    }
+    run_path = tmp_path / "data" / "runs" / "novelty-warning"
+    assert not (run_path / "novelty_rejections.jsonl").exists()
+    assert not (run_path / "generation_rejections.jsonl").exists()
+    assert not (run_path / "manual_review.jsonl").exists()
+
+    second = DataForgePipeline(
+        tmp_path, build_config(), domain, _novelty_clients(), "novelty-warning"
+    )
+    report_two = await second.run(1)
+
+    assert report_two["novelty_warning_count"] == 2
+    assert len(_read_lines(warnings_path)) == 2
 
 
 @pytest.mark.asyncio
