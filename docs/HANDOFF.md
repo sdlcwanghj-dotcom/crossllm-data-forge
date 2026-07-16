@@ -67,6 +67,12 @@ pipeline:
   novelty_enabled: false
   novelty_library_path: data/library/production-final-4runs-20260715/accepted.jsonl
   novelty_recent_window: 500
+  novelty_structure_policy: warn
+  novelty_structure_run_warn_ratio: 0.15
+  novelty_structure_run_critical_ratio: 0.25
+  novelty_structure_recent_warn_ratio: 0.15
+  novelty_structure_recent_critical_ratio: 0.20
+  novelty_structure_min_observations: 20
   novelty_structure_cap_per_run: 2
   novelty_structure_cap_recent: 6
   novelty_similarity_reject: 0.97
@@ -76,7 +82,9 @@ pipeline:
   novelty_stall_batches: 3
 ```
 
-候选新颖度过滤（`feature/crossllm-novelty-filter` 分支引入）默认关闭。开启后在出题阶段对候选做确定性去重：精确 key、结构 key（scenario|intent|rule_ids）和 2/3-gram 余弦相似度，拒绝原因为 `exact_duplicate`、`structure_cap_per_run`、`structure_cap_recent`、`similarity_reject` 或 `similarity_structure_reject`，被拒候选写入 `novelty_rejections.jsonl`。该功能目前只有离线测试和 mock smoke 验证，尚未在真实付费 run 上端到端验证，因此保持 `novelty_enabled: false`。启用前建议先用真实库跑一个小批次并检查 `novelty_rejection_rate` 是否过高。
+候选新颖度过滤默认关闭。开启后先执行精确重复和现有两级余弦相似度硬拒绝；默认 `novelty_structure_policy: warn` 将结构 key（scenario|intent|rule_ids）改为分布监控，不再因 2/6 cap 拒绝。单批预期占比和“实际载入历史 + 本批”合并占比分别按 0.15/0.25 与 0.15/0.20 产生 warning/critical，后者至少需要 20 个观察值。告警写入 `novelty_warnings.jsonl` 并汇总到 `report.json`，不会写入拒绝文件或人工队列，也不会改变候选的 novelty 接受状态。紧急回滚时将策略设为 `legacy_reject`，此时仅使用已废弃的 `novelty_structure_cap_per_run` 和 `novelty_structure_cap_recent` 恢复旧 2/6 硬拒绝；无需修改历史 JSONL。
+
+离线回放 `production-final-4runs-20260715` 的 179 条历史库与 `production-final-100-20260715-03` 的 95 条 accepted：保留 81 条，14 条仍由未改动的相似度逻辑拒绝（13 条 `similarity_structure_reject`、1 条 `similarity_reject`），结构硬拒绝为 0，共产生 6 条结构告警。此回放未调用任何付费 API。
 
 novelty 拒绝不增加候选，但仍消耗一次生成尝试，因此开启 novelty 时需要更大的尝试预算，否则真实规模的 run 会耗光 attempts 抛错、且 resume 会反复撞同一堵墙形成死锁。为此有三个配套参数：`novelty_expected_yield`（按预期产出率放大 `max_generation_attempts`）、`novelty_stall_batches`（连续这么多批 0 新增就早停，避免在已饱和的新颖空间里空烧付费调用）、`novelty_allow_shortfall`（短缺完全由 novelty 拒绝解释时降级：用已生成候选继续，并在 `report.json` 写入 `generation_shortfall`，而不是抛错；非 novelty 主因的短缺仍会硬失败）。设 `novelty_allow_shortfall=false` 可恢复旧的硬失败行为。
 
@@ -281,6 +289,7 @@ GLM 至少自然命中一次并返回符合 pass|awkward|invalid 的结果
 - `manual_review.jsonl`: 业务或技术失败样本。
 - `batch_warnings.jsonl`: 批量响应出现遗漏、重复或未知 `sample_id` 时的诊断记录。
 - `novelty_rejections.jsonl`: 启用新颖度过滤时被去重/相似度拒绝的候选及匹配来源（仅 `novelty_enabled=true` 时生成）。
+- `novelty_warnings.jsonl`: 结构分布 warning/critical；不改变候选状态，按 `sample_id + warning_code` 保证 resume 幂等。
 - `audit_warnings.jsonl`: 非强制 GLM 最终失败。
 - `preference_pairs.jsonl`: 修订前后的 chosen/rejected 对。
 - `sft_train.jsonl`: SFT messages 导出。

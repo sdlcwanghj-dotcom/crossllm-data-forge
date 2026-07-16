@@ -1,5 +1,15 @@
 # Change Log
 
+## 2026-07-16
+
+### Soft structure novelty monitoring (branch: feat/soft-structure-novelty)
+
+- Replaced structure-key hard caps with projected distribution monitoring under the default `novelty_structure_policy: warn`. Exact duplicate and both existing similarity decisions remain hard rejections and run before structure monitoring.
+- Added per-run warning/critical ratios (0.15/0.25), combined loaded-history-plus-run ratios (0.15/0.20), and a 20-observation minimum. The combined denominator uses the number of history records actually loaded, not the configured 500-record window.
+- Added structured `NoveltyDecision.warnings`, append-only `novelty_warnings.jsonl`, report counts/severity/code/top-structure summaries, and resume idempotency by `sample_id + warning_code`. Structure warnings do not enter generation rejection or manual-review artifacts and do not change novelty acceptance.
+- Preserved `legacy_reject` as an emergency rollback mode using the deprecated `novelty_structure_cap_per_run` and `novelty_structure_cap_recent` settings. Existing JSONL artifacts and the retained 179-sample library require no rewrite for rollback.
+- Offline replayed the 179-record retained library plus all 95 accepted candidates from `production-final-100-20260715-03` without API calls. The unchanged similarity logic retained 81 candidates and rejected 14 (13 structure-scoped similarity, 1 global similarity); structure hard rejections were 0 and 6 non-blocking structure warnings were produced.
+
 ## 2026-07-15
 
 ### LLM call-count reduction (branch: feature/reduce-llm-call-count)

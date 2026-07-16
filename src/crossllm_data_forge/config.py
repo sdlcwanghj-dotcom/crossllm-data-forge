@@ -48,6 +48,13 @@ class PipelineOptions(BaseModel):
     novelty_enabled: bool = False
     novelty_library_path: str | None = None
     novelty_recent_window: int = Field(default=500, ge=1, le=100000)
+    novelty_structure_policy: Literal["warn", "legacy_reject"] = "warn"
+    novelty_structure_run_warn_ratio: float = Field(default=0.15, ge=0, le=1)
+    novelty_structure_run_critical_ratio: float = Field(default=0.25, ge=0, le=1)
+    novelty_structure_recent_warn_ratio: float = Field(default=0.15, ge=0, le=1)
+    novelty_structure_recent_critical_ratio: float = Field(default=0.20, ge=0, le=1)
+    novelty_structure_min_observations: int = Field(default=20, ge=1, le=100000)
+    # Deprecated: retained only as rollback controls for legacy_reject.
     novelty_structure_cap_per_run: int = Field(default=2, ge=1, le=1000)
     novelty_structure_cap_recent: int = Field(default=6, ge=1, le=1000)
     novelty_similarity_reject: float = Field(default=0.97, ge=0, le=1)
